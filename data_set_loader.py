@@ -53,6 +53,7 @@ TAMANO_PATCH        = 224
 HU_MIN, HU_MAX      = -1000, 400
 SEED                = 42
 N_WORKERS           = 8     # punto dulce empírico para I/O paralelo
+RATIO               = 8
 
 
 # ─────────────────────────────────────────────
@@ -227,6 +228,7 @@ def _cargar_o_extraer_subset(nombre, ruta_subset, df, diccionario_rutas, clase):
             print(f"   ✅ Stub {stub_path} cargado — {stub['X'].shape[0]} patches.")
             return stub["X"], stub["y"]
         print(f"   ⚠️  Stub {stub_path} desactualizado, reprocesando...")
+        stub.close()
         os.remove(stub_path)
 
     filas = [fila for _, fila in df_subset.iterrows()]
@@ -246,39 +248,80 @@ def _firma_compendio(subsets, df):
 
 
 def construir_compendio(subsets, df, diccionario_rutas, clase):
-    """
-    Acumula patches de todos los subsets en un compendio global.
-    Solo recalcula los subsets cuyo stub no existe o es inválido.
-    """
     tipo           = "tumores" if clase == 1 else "sanos"
     compendio_path = COMPENDIO_TUMORES if clase == 1 else COMPENDIO_SANOS
     firma_global   = _firma_compendio(subsets, df)
 
     if os.path.exists(compendio_path):
-        comp = np.load(compendio_path, allow_pickle=False)
-        if str(comp["firma"][0]) == firma_global:
-            print(f"✅ Compendio {compendio_path} vigente — {comp['X'].shape[0]} patches totales.")
+        try:
+            comp = np.load(compendio_path, allow_pickle=False)
+            try:
+                firma_valida = str(comp["firma"][0]) == firma_global
+            except KeyError:
+                firma_valida = False
+            n_patches = comp["X"].shape[0] if firma_valida else 0
+            comp.close()
+        except Exception:
+            firma_valida = False
+            n_patches    = 0
+
+        if firma_valida:
+            print(f"✅ Compendio {compendio_path} vigente — {n_patches} patches totales.")
+            # Retornar como memmap para no cargar todo en RAM
+            comp = np.load(compendio_path, allow_pickle=False)
             return comp["X"], comp["y"]
+
         print(f"⚠️  Compendio {compendio_path} desactualizado, reconstruyendo...")
         os.remove(compendio_path)
 
     print(f"\n{'🔬' if clase==1 else '🫁'} Construyendo compendio {tipo} ({len(subsets)} subsets, {N_WORKERS} workers)...")
 
-    X_total, y_total = [], []
+    # ── Paso 1: contar el total de patches sin cargar nada ──
+    n_total = 0
+    stubs_validos = []
     for nombre, ruta_subset in subsets:
-        X_sub, y_sub = _cargar_o_extraer_subset(
-            nombre, ruta_subset, df, diccionario_rutas, clase
-        )
-        if len(X_sub) > 0:
-            X_total.append(X_sub)
-            y_total.append(y_sub)
+        X_sub, y_sub = _cargar_o_extraer_subset(nombre, ruta_subset, df, diccionario_rutas, clase)
+        n_total += len(X_sub)
+        stubs_validos.append((nombre, X_sub, y_sub))
 
-    X_all = np.concatenate(X_total, axis=0)
-    y_all = np.concatenate(y_total, axis=0)
+    print(f"   Total patches a escribir: {n_total}")
 
-    np.savez_compressed(compendio_path, X=X_all, y=y_all, firma=np.array([firma_global]))
-    print(f"💾 Compendio {compendio_path} guardado — {len(X_all)} patches totales.")
-    return X_all, y_all
+    # ── Paso 2: escribir chunk a chunk con memmap ──
+    # Usar archivo temporal para X e y, luego empaquetar en npz
+    mmap_x_path = compendio_path + ".x.tmp"
+    mmap_y_path = compendio_path + ".y.tmp"
+
+    X_mmap = np.memmap(mmap_x_path, dtype=np.int16, mode="w+", shape=(n_total, TAMANO_PATCH, TAMANO_PATCH))
+    y_mmap = np.memmap(mmap_y_path, dtype=np.int8,  mode="w+", shape=(n_total,))
+
+    offset = 0
+    for nombre, X_sub, y_sub in stubs_validos:
+        n = len(X_sub)
+        X_mmap[offset:offset + n] = X_sub
+        y_mmap[offset:offset + n] = y_sub
+        offset += n
+        print(f"   ✍️  {nombre}: {n} patches escritos (total acumulado: {offset})")
+        del X_sub, y_sub
+
+    # Flush a disco
+    X_mmap.flush()
+    y_mmap.flush()
+
+    # ── Paso 3: empaquetar en npz y limpiar temporales ──
+    print(f"   📦 Empaquetando compendio en {compendio_path}...")
+    np.savez_compressed(
+        compendio_path,
+        X=np.array(X_mmap),
+        y=np.array(y_mmap),
+        firma=np.array([firma_global])
+    )
+    del X_mmap, y_mmap
+    os.remove(mmap_x_path)
+    os.remove(mmap_y_path)
+
+    comp = np.load(compendio_path, allow_pickle=False)
+    print(f"💾 Compendio {compendio_path} guardado — {comp['X'].shape[0]} patches totales.")
+    return comp["X"], comp["y"]
 
 
 # ─────────────────────────────────────────────
@@ -289,7 +332,7 @@ def balancear(X_healthy, y_healthy, X_tumor, y_tumor):
     rng = np.random.default_rng(SEED)
 
     n_tumor          = len(X_tumor)
-    n_healthy_target = n_tumor * 2      # ratio 2:1
+    n_healthy_target = n_tumor * RATIO      # ratio 2:1
 
     # Undersampling sanos
     idx              = rng.choice(len(X_healthy), size=n_healthy_target, replace=False)
@@ -312,8 +355,41 @@ def balancear(X_healthy, y_healthy, X_tumor, y_tumor):
     print(f"   Sanos  (y=0) : {(y_bal == 0).sum()}")
     print(f"   Tumor  (y=1) : {(y_bal == 1).sum()}")
     print(f"   Ratio        : {(y_bal==0).sum() / (y_bal==1).sum():.2f}:1")
+
     return X_bal, y_bal
 
+
+def samplear_sanos_directo(subsets, n_target):
+    rng = np.random.default_rng(SEED)
+
+    # Contar patches por subset
+    conteos = []
+    for nombre, _ in subsets:
+        stub_path = f"stub_sanos_{nombre}.npz"
+        stub = np.load(stub_path, allow_pickle=False)
+        conteos.append((nombre, stub["X"].shape[0]))
+        stub.close()
+
+    total_sanos = sum(c for _, c in conteos)
+    print(f"   Total sanos disponibles : {total_sanos}")
+    print(f"   Muestras necesarias     : {n_target}")
+
+    # Samplear proporcionalmente
+    X_result, y_result = [], []
+    for nombre, n_subset in conteos:
+        n_tomar   = min(round(n_target * (n_subset / total_sanos)), n_subset)
+        stub_path = f"stub_sanos_{nombre}.npz"
+        stub      = np.load(stub_path, allow_pickle=False)
+        idx       = rng.choice(n_subset, size=n_tomar, replace=False)
+        X_result.append(np.array(stub["X"][idx]))
+        y_result.append(np.array(stub["y"][idx]))
+        stub.close()
+        print(f"   {nombre}: {n_tomar} de {n_subset} patches tomados")
+
+    X_all = np.concatenate(X_result, axis=0)
+    y_all = np.concatenate(y_result, axis=0)
+    perm  = rng.permutation(len(X_all))
+    return X_all[perm], y_all[perm]
 
 # ─────────────────────────────────────────────
 # PASO 7: SPLIT TRAIN / TEST
@@ -355,7 +431,7 @@ def main():
     print("  PIPELINE PREPROCESAMIENTO LUNA16")
     print("=" * 55)
 
-    # 1. Descubrir y descomprimir todos los subsets disponibles
+    # 1. Descubrir y descomprimir
     subsets = descubrir_subsets()
 
     # 2. Cargar CSVs
@@ -365,27 +441,38 @@ def main():
     print("\n🗂️  Construyendo índice de rutas...")
     diccionario_rutas = construir_indice(subsets)
 
-    # 4. Extraer tumores (clase 1) — compendio acumulativo por subset
+    # 4. Extraer tumores — compendio (son pocos, caben en RAM)
     X_tumor, y_tumor = construir_compendio(
         subsets, df_anotaciones, diccionario_rutas, clase=1
     )
     del df_anotaciones
 
-    # 5. Extraer sanos (clase 0) — compendio acumulativo por subset
-    X_healthy, y_healthy = construir_compendio(
-        subsets, df_sanos, diccionario_rutas, clase=0
-    )
+    # 5. Garantizar que existan los stubs de sanos por subset
+    #    (sin cargar todo en RAM, solo genera los que faltan)
+    print("\n🫁 Verificando stubs de sanos por subset...")
+    for nombre, ruta_subset in subsets:
+        stub_path = f"stub_sanos_{nombre}.npz"
+        if not os.path.exists(stub_path):
+            print(f"   ⚠️  {stub_path} no existe, generando...")
+            _cargar_o_extraer_subset(nombre, ruta_subset, df_sanos, diccionario_rutas, clase=0)
+        else:
+            print(f"   ✅ {stub_path} existe.")
     del df_sanos, diccionario_rutas
 
-    # 6. Balancear
+    # 6. Samplear sanos directo desde stubs (sin cargar todo)
+    n_healthy_target = len(X_tumor) * RATIO
+    print(f"\n🎯 Sampleando {n_healthy_target} sanos desde stubs...")
+    X_healthy, y_healthy = samplear_sanos_directo(subsets, n_healthy_target)
+
+    # 7. Balancear
     X_bal, y_bal = balancear(X_healthy, y_healthy, X_tumor, y_tumor)
     del X_healthy, y_healthy, X_tumor, y_tumor
 
-    # 7. Split
+    # 8. Split
     X_train, X_test, y_train, y_test = split(X_bal, y_bal)
     del X_bal, y_bal
 
-    # 8. Guardar
+    # 9. Guardar
     guardar_split(X_train, X_test, y_train, y_test)
     del X_train, X_test, y_train, y_test
 
