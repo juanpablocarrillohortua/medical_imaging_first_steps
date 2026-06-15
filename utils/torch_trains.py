@@ -139,5 +139,3 @@ def train_loop(
 
 
     return history
-
-
