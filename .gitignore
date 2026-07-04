@@ -2,6 +2,8 @@ acrin_nsclc_fdg_pet
 venv/
 __pycache__/
 metadata/
-data/
 *.npz
 *.pkl
+subset*/
+*.csv
+*.zip
